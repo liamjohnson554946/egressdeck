@@ -30,11 +30,11 @@ npm start
 
 ## 安装到 VPS
 
-公开 GitHub 仓库准备完成后，在目标 Debian / Ubuntu VPS 上以 root 执行安装器（将 `OWNER/REPOSITORY` 替换成公开仓库地址）：
+在目标 Debian / Ubuntu VPS 上以 root 执行公开仓库中的安装器：
 
 ```sh
-curl -fsSL --proto =https --tlsv1.2 https://raw.githubusercontent.com/OWNER/REPOSITORY/main/install-panel.sh -o /tmp/install-panel.sh
-bash /tmp/install-panel.sh OWNER/REPOSITORY
+curl -fsSL --proto =https --tlsv1.2 https://raw.githubusercontent.com/liamjohnson554946/egressdeck/main/install-panel.sh -o /tmp/install-panel.sh
+bash /tmp/install-panel.sh liamjohnson554946/egressdeck
 ```
 
 安装器配置 root systemd 服务，服务只绑定 `127.0.0.1:8780`。在自己的电脑建立 SSH 隧道后打开面板：
