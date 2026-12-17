@@ -21,4 +21,5 @@ jobs:
           node --check src/remote.mjs
           node --check test/config.test.mjs
           node --check test/server.test.mjs
+          node --check test/secrets.test.mjs
           bash -n install-panel.sh

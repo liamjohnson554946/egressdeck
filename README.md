@@ -8,7 +8,7 @@ EgressDeck 是一个仅监听本机回环地址的代理出口部署面板，支
 
 - 原生直连：服务器自身公网 IP 为出口。
 - WARP：安装 Cloudflare WARP CLI 的 proxy 模式，sing-box 通过本机 SOCKS 代理使用 WARP 出口。
-- VPNGate：安装官方 `ghcr.io/openmili/aimili-vpngate:2.1` 容器，sing-box 连接其 `127.0.0.1:7928` SOCKS5 出口。Aimili 管理界面仅绑定 `127.0.0.1:18787`。
+- VPNGate：安装官方 `ghcr.io/openmili/aimili-vpngate:2.1` 容器，sing-box 连接其 `127.0.0.1:7928` SOCKS5 出口。容器需要 TUN、`NET_ADMIN` 和 `NET_RAW`，并启用 `no-new-privileges`；它可能修改服务器路由；Aimili 管理界面仅绑定 `127.0.0.1:18787`。GHCR 的 `2.1` 是可变标签，每次部署都会拉取当时的镜像。
 - 住宅出口：连接你已有并有权使用的 SOCKS5 或 HTTP CONNECT 住宅代理端点。面板不自动安装第三方住宅 Agent。
 - 链式出口：连接你提供的 SOCKS5 或 HTTP CONNECT 上游。
 - 每种启用的出口都创建独立的 SOCKS5 监听端口和客户端认证。CF 入口也能选择其中一个出口。
@@ -50,11 +50,11 @@ ssh -N -L 8780:127.0.0.1:8780 root@VPS_IP
 1. 桌面模式填写服务器公网 IP、SSH 端口、root 用户及本机私钥路径；VPS 模式填写当前 VPS 的公网地址，用于生成节点信息。
 2. 选择出口并设置每个外部端口的客户端用户名和至少 12 位密码。住宅/链式上游凭据只在本次请求内存中使用。
 3. 可先点“测试 SSH”或“测试本机环境”。
-4. 选择 CF 中转时，填已接入 Cloudflare 的主机名、Zone、服务器公网 IPv4 和 Cloudflare API Token。Token 只需 `Zone:DNS:Edit` 与 `Zone:Read`，并仅授予所需 Zone。部署会将 A 记录设置为橙云代理。
-5. 点击“部署选中组件”并确认。面板按运行模式通过 SSH 或在本机安装 sing-box、所选组件和服务配置，校验 sing-box JSON 后重启服务。服务器启用 UFW 时会放行代理端口和 CF 的 443/TCP。
-6. 同时在 VPS 提供商的安全组/云防火墙放行需要的 TCP 端口。建议只允许你自己的客户端 IP 访问 SOCKS 端口。CF 域名的 SSL/TLS 模式设为 `Full (strict)`，并确认 Cloudflare WebSockets 已启用。
+4. 选择 CF 中转时，填已接入 Cloudflare 的主机名、Zone、服务器公网 IPv4 和 Cloudflare API Token。Token 只需 `Zone:DNS:Edit` 与 `Zone:Read`，并仅授予所需 Zone。远端服务部署成功后，面板再将 A 记录设置为橙云代理。
+5. 点击“部署选中组件”并确认。面板按运行模式通过 SSH 或在本机安装 sing-box、所选组件和服务配置，先校验临时 sing-box 配置，再原子替换配置并重启服务。
+6. UFW 来源白名单可填写 IPv4 或 IPv4/CIDR；填写后只允许该来源访问代理端口。留空时面板不会添加代理端口的 UFW 放行规则。启用 CF 时会放行 443/TCP。你仍需检查 VPS 提供商的安全组/云防火墙。CF 域名的 SSL/TLS 模式设为 `Full (strict)`，并确认 Cloudflare WebSockets 已启用。
 
-部署支持 Debian/Ubuntu amd64、arm64。AimiliVPNGate 额外需要 Docker 和 `/dev/net/tun`。WARP 及 VPNGate 可能会被网络、服务商或所在地区限制；部署成功不代表目标出口始终可连通。
+Cloudflare DNS API 更新若失败，任务会报告失败，但远端代理服务可能已经部署完成。修正 Token 权限或 DNS 记录后，可用相同配置重试。部署支持 Debian/Ubuntu amd64、arm64。WARP 及 VPNGate 可能会被网络、服务商或所在地区限制；部署成功不代表目标出口始终可连通。VPNGate 使用公开志愿者节点，不能保证是住宅 IP，也不保证节点安全或稳定。
 
 ## Cloudflare 订阅和入口
 
@@ -72,7 +72,7 @@ ssh -N -L 8780:127.0.0.1:8780 root@VPS_IP
 | 面板出口 | VPS 侧连接 | 说明 |
 | --- | --- | --- |
 | 原生 IP | sing-box direct | 使用部署 VPS 的直接出口。 |
-| WARP | WARP CLI 本地 SOCKS 端口 40000 | Cloudflare WARP 出口；WARP CLI 版本或地区限制可能导致安装失败。 |
+| WARP | WARP CLI 本地 SOCKS 端口（默认 40000，可配置） | 部署会把所选端口传给 WARP CLI 并检查连接状态；CLI 版本或地区限制可能导致安装失败。 |
 | AimiliVPN / VPNGate | Docker 容器 `127.0.0.1:7928` | VPNGate 志愿者节点，不保证为住宅 IP，也不保证隐私、稳定或数据安全。 |
 | 住宅代理 | 你提供的 SOCKS5/HTTP 上游 | 面板只接入已有服务，不会自动注册、购买或运行未经审核的住宅 Agent。 |
 | 链式代理 | 你提供的 SOCKS5/HTTP 上游 | sing-box 将入站连接继续发往该上游。 |
@@ -81,9 +81,9 @@ Aimili 管理界面默认只监听 VPS 回环的 `18787`。如需打开，可从
 
 ## 上游项目与实现边界
 
-- [Argosbx](https://github.com/yonggekkk/argosbx)：GPL-3.0，支持多种 sing-box/Xray 协议、CDN/Argo 入口和 WARP 出口。此面板不复制其脚本或整套协议菜单，使用 sing-box 重新实现本项目展示的多出口与 WebSocket/CDN 路径；不覆盖 Argosbx 的所有协议、15 类 WARP 组合或 Argo 功能。
-- [acme-yg](https://github.com/yonggekkk/acme-yg)：GPL-3.0 且以交互式菜单为主；核查到独立 HTTP 验证会对 80 端口进程执行 `kill -9`，并存在清理既有 ACME 状态和 cron 的行为。面板使用 Certbot Cloudflare DNS-01，不自动执行该菜单，也不占用或杀死 80 端口服务。
-- [AimiliVPNGate](https://github.com/OpenMili/aimili-vpngate)：GPL-3.0。面板通过官方 GHCR 2.1 容器提供本机 SOCKS5 出口，不在本仓库分发其源码。AimiliVPNGate 使用公开的 VPNGate 节点，不能把它描述为确定的住宅 IP。
+- [Argosbx](https://github.com/yonggekkk/argosbx)：官方 `main` 脚本自报 `V26.11.20`，许可证 GPL-3.0。它保存生成命令和 Argo token、管理自己的 systemd/OpenRC/cron，并包含清除 NAT 规则和放开所有 iptables 端口的操作。此面板不执行其活动分支脚本，也不覆盖 Xray、协议全集或 Cloudflared-Argo 功能。
+- [acme-yg](https://github.com/yonggekkk/acme-yg)：脚本自报 `V26.6.17`，许可证 GPL-3.0。80 验证会强制结束占用进程；签发前重装会删除 `~/.acme.sh` 账户与证书状态，失败清理也会移除续期状态；cron 操作会删除所有含 `--cron` 的任务行。README 宣称的 nip.io 自动拼接、指定域名续期和证书撤销在当前代码中被注释。此面板继续使用 Certbot DNS-01，不运行该菜单。
+- [AimiliVPNGate](https://github.com/OpenMili/aimili-vpngate)：Release Notes 标示 `V2.1.10`，许可证 GPL-3.0。面板通过可变 GHCR `:2.1` 标签提供回环 SOCKS5 出口，不在本仓库分发其源码；VPNGate 志愿节点不保证是住宅 IP、安全或稳定。
 - [Free-Residential-IP-Proxy-Controller](https://github.com/a6216abcd/Free-Residential-IP-Proxy-Controller)：可用 SOCKS5/HTTP 代理地址作为住宅出口上游。调研发现该仓库未声明许可证，且其 Worker 的 `/agent` 与 `/scripts/*` 有未认证脚本路由泄露凭据的问题，因此面板不自动部署或执行其 root 安装脚本。
 
 ## 远程安装所做更改

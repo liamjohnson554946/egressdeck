@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -56,6 +56,50 @@ async function request(url, pathname, body, cookie = "") {
   const result = await response.json();
   return { response, result, cookie: (response.headers.get("set-cookie") || "").split(";")[0] };
 }
+
+test("local deployment routes the generated script instead of server metadata", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  assert.equal((source.match(/startLocal\(script,secrets,onLine\)/g) || []).length, 2);
+});
+
+test("refuses malformed panel account records", { timeout: 12000 }, async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "egressdeck-auth-test-"));
+  const port = await freePort();
+  await writeFile(path.join(dataDir, "auth.json"), JSON.stringify({ username: "panel-user", salt: "00", hash: "00", createdAt: Date.now() }));
+  const proc = startServer(port, dataDir);
+  try {
+    const code = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 5000);
+      proc.child.once("exit", (exitCode) => { clearTimeout(timer); resolve(exitCode); });
+    });
+    assert.notEqual(code, null, "server should reject malformed auth data during startup");
+    assert.notEqual(code, 0);
+    assert.match(proc.output, /面板账号文件格式无效/);
+  } finally {
+    if (proc.child.exitCode === null) proc.child.kill("SIGKILL");
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("only one concurrent first-run request creates the permanent account", { timeout: 20000 }, async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "egressdeck-setup-race-"));
+  const port = await freePort();
+  const url = "http://127.0.0.1:" + port;
+  const proc = startServer(port, dataDir);
+  try {
+    await waitReady(proc, url);
+    const attempts = await Promise.all([
+      request(url, "/api/setup", { username: "first-user", password: "first-password-12345" }),
+      request(url, "/api/setup", { username: "second-user", password: "second-password-12345" }),
+    ]);
+    assert.deepEqual(attempts.map((x) => x.response.status).sort(), [200, 409]);
+    const saved = JSON.parse(await readFile(path.join(dataDir, "auth.json"), "utf8"));
+    assert.ok(["first-user", "second-user"].includes(saved.username));
+  } finally {
+    await stopServer(proc).catch(() => proc.child.kill("SIGKILL"));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
 
 test("panel account remains usable after server restart", { timeout: 20000 }, async () => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "egressdeck-test-"));
