@@ -1,0 +1,64 @@
+import http from "node:http";
+import { readFile, writeFile, mkdir, chmod } from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { normalize } from "./src/config.mjs";
+import { buildScript, probeScript, startLocal, startSsh } from "./src/remote.mjs";
+const scrypt = promisify(scryptCallback);
+const port = Number(process.env.PORT || 8780);
+const localMode = process.env.PANEL_LOCAL_DEPLOY === "1";
+if (localMode && (typeof process.getuid !== "function" || process.getuid() !== 0)) throw new Error("本机部署模式必须以 root 运行");
+const dataDir = process.env.PANEL_DATA_DIR || path.join(os.homedir(), ".proxy-egress-panel");
+const authFile = path.join(dataDir, "auth.json");
+const appDir = path.dirname(fileURLToPath(import.meta.url));
+const uiFile = path.join(appDir, "public", "index.html");
+const sessions = new Map(); const jobs = new Map(); const attempts = new Map(); let runningJob = null; let auth = null;
+await mkdir(dataDir, { recursive: true, mode: 0o700 }); await chmod(dataDir, 0o700);
+try { auth = JSON.parse(await readFile(authFile, "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; }
+function json(res, code, body) { const data = Buffer.from(JSON.stringify(body)); res.writeHead(code, { "content-type": "application/json; charset=utf-8", "content-length": data.length, "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" }); res.end(data); }
+function validHost(req) { const h = req.headers.host || ""; return ["localhost:"+port,"127.0.0.1:"+port,"[::1]:"+port].includes(h); }
+function originOk(req) { return req.headers.origin === "http://" + req.headers.host; }
+async function body(req) { let data=""; for await (const part of req) { data += part; if (data.length > 1_000_000) throw new Error("请求内容过大"); } try { return JSON.parse(data || "{}"); } catch { throw new Error("JSON 请求无效"); } }
+function session(req) { const cookie=(req.headers.cookie||"").split(";").map(x=>x.trim()).find(x=>x.startsWith("panel_session=")); return cookie ? sessions.get(cookie.slice(14)) : null; }
+function setCookie(res, token) { res.setHeader("set-cookie", "panel_session="+token+"; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800"); }
+function clearCookie(res) { res.setHeader("set-cookie", "panel_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); }
+async function setCloudflareDns(cf) {
+  const headers={Authorization:"Bearer "+cf.apiToken,"Content-Type":"application/json"}; const base="https://api.cloudflare.com/client/v4";
+  const z=await fetch(base+"/zones?name="+encodeURIComponent(cf.zone),{headers,signal:AbortSignal.timeout(15000)}); const zj=await z.json(); if(!z.ok||!zj.success||!zj.result?.length) throw new Error("Cloudflare Zone 查询失败；请确认 Token 有 Zone:Read 和目标 Zone 权限");
+  const zoneId=zj.result.find(x=>x.name===cf.zone)?.id; if(!zoneId) throw new Error("Token 无法访问所填 Cloudflare Zone");
+  const url=base+"/zones/"+zoneId+"/dns_records?type=A&name="+encodeURIComponent(cf.domain); const q=await fetch(url,{headers,signal:AbortSignal.timeout(15000)}); const qj=await q.json(); if(!q.ok||!qj.success) throw new Error("Cloudflare DNS 记录读取失败；需要 Zone:DNS:Edit 权限");
+  const conflict=await fetch(base+"/zones/"+zoneId+"/dns_records?name="+encodeURIComponent(cf.domain),{headers,signal:AbortSignal.timeout(15000)}); const cj=await conflict.json(); if(!conflict.ok||!cj.success) throw new Error("Cloudflare DNS 检查失败"); if(cj.result.some(x=>x.type!=="A")) throw new Error("该主机名存在非 A DNS 记录；为避免覆盖，已停止部署");
+  const record=qj.result.find(x=>x.name===cf.domain); const payload={type:"A",name:cf.domain,content:cf.originIp,ttl:1,proxied:true}; const method=record?"PUT":"POST"; const endpoint=record?base+"/zones/"+zoneId+"/dns_records/"+record.id:base+"/zones/"+zoneId+"/dns_records";
+  const r=await fetch(endpoint,{method,headers,body:JSON.stringify(payload),signal:AbortSignal.timeout(15000)}); const j=await r.json(); if(!r.ok||!j.success) throw new Error("Cloudflare A 记录设置失败；请确认 Token 有目标 Zone 的 DNS:Edit 权限"); return "Cloudflare A 记录已设置为代理模式（橙云）。";
+}
+function serializeJob(j) { return { id:j.id,state:j.state,lines:j.lines,subscriptionUrl:j.subscriptionUrl||"",subscriptionYaml:j.subscriptionUrl?"":(j.subscriptionYaml||""),client:j.client||"",enabled:j.enabled||[],startedAt:j.startedAt,finishedAt:j.finishedAt||null }; }
+async function runJob(job, deployment, rawBody) {
+  try { if(deployment.certificate){ job.lines.push("检查 Cloudflare Token 权限并更新 DNS 记录…"); job.lines.push(await setCloudflareDns(deployment.certificate)); }
+    job.lines.push(localMode?"在本机 VPS 安装和配置所选出口…":"通过 SSH 安装和配置所选出口…"); const secretValues=[]; const walk=(o)=>{ if(typeof o==="string"&&o.length>5) secretValues.push(o); else if(o&&typeof o==="object") Object.values(o).forEach(walk); }; walk(rawBody);
+    const execute=localMode?startLocal:(_server,script,secrets,onLine)=>startSsh(deployment.server,script,secrets,onLine);
+    await execute(deployment.server,buildScript(deployment),secretValues,(line)=>{ if(job.lines.length<600) job.lines.push(line); }); job.state="completed"; job.lines.push(localMode?"本机部署完成。":"部署完成。首次 SSH 连接请核验服务器主机指纹。");
+  } catch(e) { job.state="failed"; job.lines.push("失败："+(e.message||"未知错误").slice(0,300)); } finally { job.finishedAt=Date.now(); runningJob=null; }
+}
+function fail(res, code, error) { json(res,code,{error:String(error).slice(0,400)}); }
+const server=http.createServer(async(req,res)=>{
+  try { if(!validHost(req)) return fail(res,400,"面板仅允许 localhost / 127.0.0.1 / ::1 访问"); if(["POST","PUT","PATCH","DELETE"].includes(req.method)&&!originOk(req)) return fail(res,403,"请求来源检查失败");
+    const url=new URL(req.url,"http://localhost");
+    if(req.method==="GET"&&url.pathname==="/"){ const html=await readFile(uiFile); res.writeHead(200,{"content-type":"text/html; charset=utf-8","content-length":html.length,"cache-control":"no-store","content-security-policy":"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'","x-frame-options":"DENY","x-content-type-options":"nosniff","referrer-policy":"no-referrer"}); return res.end(html); }
+    if(req.method==="GET"&&url.pathname==="/api/setup-status") return json(res,200,{configured:Boolean(auth)});
+    if(req.method==="POST"&&url.pathname==="/api/setup"){ if(auth) return fail(res,409,"面板已完成首次设置"); const b=await body(req); const u=String(b.username||""); const p=String(b.password||""); if(!/^[A-Za-z0-9_.-]{3,64}$/.test(u)||p.length<14||p.length>256) return fail(res,400,"用户名需 3-64 位；密码需 14-256 位"); const salt=randomBytes(16); const hash=await scrypt(p,salt,64); auth={username:u,salt:salt.toString("hex"),hash:hash.toString("hex"),createdAt:Date.now()}; await writeFile(authFile,JSON.stringify(auth),{mode:0o600,flag:"wx"}); await chmod(authFile,0o600); const token=randomBytes(32).toString("hex"); sessions.set(token,{username:u,expires:Date.now()+28800000}); setCookie(res,token); return json(res,200,{username:u}); }
+    if(req.method==="POST"&&url.pathname==="/api/login"){ const ip=req.socket.remoteAddress||"local"; const item=attempts.get(ip)||{count:0,until:0}; if(item.until>Date.now()) return fail(res,429,"登录失败次数过多，请稍后再试"); const b=await body(req); const usernameIn=String(b.username||""); const password=String(b.password||""); const salt=auth?Buffer.from(auth.salt,"hex"):Buffer.alloc(16); const expected=auth?Buffer.from(auth.hash,"hex"):Buffer.alloc(64); const actual=Buffer.from(await scrypt(password,salt,64)); const match=auth&&usernameIn===auth.username&&timingSafeEqual(actual,expected); if(!match){ item.count++; if(item.count>=5){item.count=0;item.until=Date.now()+300000;} attempts.set(ip,item); return fail(res,401,"用户名或密码错误"); } attempts.delete(ip); const token=randomBytes(32).toString("hex"); sessions.set(token,{username:auth.username,expires:Date.now()+28800000}); setCookie(res,token); return json(res,200,{username:auth.username}); }
+    if(req.method==="POST"&&url.pathname==="/api/logout"){ const c=(req.headers.cookie||"").split(";").map(x=>x.trim()).find(x=>x.startsWith("panel_session=")); if(c)sessions.delete(c.slice(14)); clearCookie(res); return json(res,200,{ok:true}); }
+    const current=session(req); if(!current||current.expires<Date.now()){clearCookie(res);return fail(res,401,"请先登录");}
+    if(req.method==="GET"&&url.pathname==="/api/me") return json(res,200,{username:current.username,deploymentMode:localMode?"local":"ssh"});
+    if(req.method==="POST"&&url.pathname==="/api/test"){ const b=await body(req); const d=normalize({...b,cloudflare:{enabled:false},exits:{direct:{...(b.exits?.direct||{})}}}); const job={id:randomBytes(12).toString("hex"),state:"running",lines:[localMode?"检查面板所在 VPS 的本机部署环境…":"SSH 连通性检查中…"],startedAt:Date.now()}; if(runningJob)return fail(res,409,"已有部署或检查正在进行"); runningJob=job;jobs.set(job.id,job); const execute=localMode?startLocal:(_server,script,secrets,onLine)=>startSsh(d.server,script,secrets,onLine); execute(d.server,probeScript(),[],line=>job.lines.push(line)).then(()=>{job.state="completed";job.finishedAt=Date.now();job.lines.push(localMode?"本机运行环境检查完成。":"SSH 检查完成。请确保 root 公钥认证可用。");runningJob=null;}).catch(e=>{job.state="failed";job.finishedAt=Date.now();job.lines.push("检查失败："+e.message);runningJob=null;}); return json(res,202,{id:job.id}); }
+    if(req.method==="POST"&&url.pathname==="/api/deploy"){ if(runningJob)return fail(res,409,"已有部署任务正在运行"); const b=await body(req); if(b.confirm!=="DEPLOY")return fail(res,400,"请在确认框中勾选同意远程安装"); const deployment=normalize(b); if(deployment.server.user!=="root")return fail(res,400,"当前只支持以 root 进行 SSH 部署；请使用专用 root SSH 密钥"); const job={id:randomBytes(12).toString("hex"),state:"running",lines:["已接收部署请求。"],startedAt:Date.now(),subscriptionUrl:deployment.subscription.url,subscriptionYaml:deployment.subscription.yaml,client:deployment.client,enabled:deployment.enabled}; runningJob=job;jobs.set(job.id,job); void runJob(job,deployment,b); return json(res,202,{id:job.id,subscriptionUrl:job.subscriptionUrl,client:job.client,enabled:job.enabled}); }
+    if(req.method==="GET"&&url.pathname.startsWith("/api/jobs/")){ const id=url.pathname.slice("/api/jobs/".length); const job=jobs.get(id); if(!job)return fail(res,404,"任务不存在"); return json(res,200,serializeJob(job)); }
+    return fail(res,404,"未找到");
+  } catch(e) { return fail(res,400,e.message||"请求失败"); }
+});
+server.listen(port,"127.0.0.1",()=>{ console.log("Proxy Egress Panel listening on http://127.0.0.1:"+port); console.log("First-run credentials are created in the browser; auth hash stored in "+authFile); });
+for(const signal of ["SIGINT","SIGTERM"]){process.on(signal,()=>{server.close(()=>process.exit(0));setTimeout(()=>process.exit(1),3000).unref();});}
+setInterval(()=>{const now=Date.now();for(const [t,s] of sessions)if(s.expires<now)sessions.delete(t);for(const [k,j] of jobs)if(j.finishedAt&&now-j.finishedAt>86400000)jobs.delete(k);},60000).unref();
