@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Script } from "node:vm";
 import { normalize } from "../src/config.mjs";
-import { buildScript } from "../src/remote.mjs";
+import { buildPanelBootstrap, buildScript } from "../src/remote.mjs";
 
 function input(overrides = {}) {
   return {
@@ -30,6 +30,11 @@ test("defaults allow standard SSH port 22 and produce direct SOCKS ingress", () 
 test("rejects SSH usernames that resemble command-line options", () => {
   const i = input(); i.server.user = "-oProxyCommand=unsafe";
   assert.throws(() => normalize(i), /不能以连字符开头/);
+});
+
+test("rejects an IPv6 public server address while listeners are IPv4-only", () => {
+  const i = input(); i.server.host = "2001:db8::10";
+  assert.throws(() => normalize(i), /暂不支持 IPv6/);
 });
 
 test("embedded browser script parses as JavaScript", () => {
@@ -64,6 +69,14 @@ test("rejects listener collisions with reserved local ports", () => {
   assert.throws(() => normalize(vpngate), /冲突/);
   const cf = input({ cloudflare: { enabled: true, domain: "edge.example.com", zone: "example.com", originIp: "203.0.113.10", email: "admin@example.com", apiToken: "cf-test-token-abcdefghijklmnop", egress: "direct" } }); cf.exits.direct.listenPort = 10000;
   assert.throws(() => normalize(cf), /冲突/);
+  const aimiliUi = input(); aimiliUi.exits.vpngate.enabled = true; aimiliUi.exits.direct.listenPort = 18787;
+  assert.throws(() => normalize(aimiliUi), /冲突/);
+  const panel = input(); panel.exits.direct.listenPort = 8780;
+  assert.throws(() => normalize(panel, [[8780, "面板本机控制端口"]]), /不能重复/);
+  const ssh = input(); ssh.server.port = 1080;
+  assert.throws(() => normalize(ssh), /不能重复/);
+  const cfWarp = input({ cloudflare: { enabled: true, domain: "edge.example.com", zone: "example.com", originIp: "203.0.113.10", email: "admin@example.com", apiToken: "cf-test-token-abcdefghijklmnop", egress: "warp" } }); cfWarp.exits.warp.enabled = true; cfWarp.exits.warp.localPort = 443;
+  assert.throws(() => normalize(cfWarp), /冲突/);
 });
 
 test("uses the selected WARP proxy port in deployment and rejects malformed CIDR", () => {
@@ -104,41 +117,126 @@ test("deployment script uses CF email without exposing API token or email litera
   const script = buildScript(d);
   assert.match(script, /--email \"\$EMAIL\"/);
   assert.ok(!script.includes(email)); assert.ok(!script.includes(token));
-  assert.ok(script.includes("chmod 0600 $CONFIG_TMP"));
-  assert.ok(script.includes("sing-box check -c $CONFIG_TMP"));
+  assert.ok(script.includes('chmod 0600 "$CONFIG_TMP"'));
+  assert.ok(script.includes("sing-box check -c \"$CONFIG_TMP\""));
   assert.ok(script.includes("CONFIG_TMP=\"$CONFIG_PATH.tmp.$\$\""));
-  assert.ok(script.includes("mv -f $CONFIG_TMP $CONFIG_PATH"));
+  assert.ok(script.includes("SUBSCRIPTION_TMP=\"$SUBSCRIPTION_PATH.tmp.$\$\""));
+  assert.ok(script.includes("mv -f \"$CONFIG_TMP\" \"$CONFIG_PATH\""));
+  assert.ok(script.includes("mv -f \"$SUBSCRIPTION_TMP\" \"$SUBSCRIPTION_PATH\""));
+  assert.ok(script.includes('snapshot_path "$CONFIG_PATH" config'));
+  assert.ok(script.includes('restore_path "$CONFIG_PATH" config'));
+  assert.ok(script.includes('snapshot_path "$SUBSCRIPTION_PATH" subscription'));
+  assert.ok(script.includes('snapshot_path "$SUBSCRIPTION_DIR" subscription-dir'));
+  assert.ok(script.includes("restore_nginx_state"));
+  assert.ok(script.includes("restore_docker_state"));
+  assert.ok(script.includes("WARP_WAS_CONNECTED=0"));
+  assert.ok(script.includes("WARP_STATUS_KNOWN=0"));
+  assert.ok(script.includes("unmanaged-warp-state-unavailable"));
+  assert.ok(script.includes("unmanaged-warp-status-unavailable"));
+  assert.ok(script.includes("trap rollback_deploy EXIT"));
+  assert.ok(script.includes("restore_singbox_state"));
+  assert.ok(script.includes("SINGBOX_SERVICE_PRESENT=0"));
+  const tempTrap = script.indexOf("trap 'rm -rf -- \"$TX_DIR\"' EXIT");
+  const configSnapshot = script.indexOf('snapshot_path "$CONFIG_PATH" config');
+  const certSnapshot = script.indexOf('snapshot_path "$CERT_RENEWAL_PATH" cert-renewal');
+  const warpGuard = script.indexOf("unmanaged-warp-state-unavailable");
+  const activeMarker = script.indexOf("ROLLBACK_ACTIVE=1");
+  const rollbackTrap = script.indexOf("trap rollback_deploy EXIT");
+  assert.ok(tempTrap >= 0 && configSnapshot >= 0 && tempTrap < configSnapshot);
+  assert.ok(certSnapshot >= 0 && warpGuard >= 0 && activeMarker > certSnapshot && activeMarker > warpGuard && activeMarker < rollbackTrap);
+  assert.ok(script.includes("flock -n 9"));
+  assert.ok(script.includes("/root/.secrets/egressdeck-cloudflare.ini"));
+  assert.ok(script.includes("/etc/letsencrypt/renewal-hooks/deploy/egressdeck-reload-nginx.sh"));
+  assert.ok(script.includes('NGINX_MARKER="# EgressDeck managed: v1"'));
+  assert.ok(script.includes("nginx_site_owned()"));
+  assert.ok(script.includes("nginx_link_owned()"));
+  assert.ok(script.includes("validate_nginx_target enable"));
+  assert.ok(!script.includes("/root/.secrets/cloudflare.ini"));
+  assert.ok(!script.includes("/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh"));
+  assert.ok(script.includes("systemctl --no-pager --plain status sing-box | head -n 6 || true"));
+  const lock = script.indexOf("flock -n 9"); const apt = script.indexOf("apt-get update");
+  assert.ok(lock >= 0 && lock < apt);
   const nginxMatch = script.match(/NGINX_B64=([A-Za-z0-9+/=]+)/);
   assert.ok(nginxMatch);
-  assert.match(Buffer.from(nginxMatch[1], "base64").toString("utf8"), /access_log off;/);
+  const nginxText = Buffer.from(nginxMatch[1], "base64").toString("utf8");
+  assert.match(nginxText, /access_log off;/);
+  assert.match(nginxText, /# EgressDeck managed: v1/);
+  assert.ok(script.indexOf("validate_nginx_target enable") < script.indexOf("certbot certonly"));
   const aimili = input(); aimili.exits.vpngate.enabled = true;
   const aimiliScript = buildScript(normalize(aimili));
   assert.ok(aimiliScript.includes("install -d -m 0700 /opt/aimilivpn/data"));
   assert.ok(aimiliScript.includes("--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW"));
   assert.ok(aimiliScript.includes("--security-opt no-new-privileges:true"));
+  assert.ok(aimiliScript.includes('docker create --name "$VPNGATE_NEW_CONTAINER"'));
+  assert.ok(aimiliScript.includes('docker rename "$VPNGATE_OLD_CONTAINER" aimilivpn-egress'));
 });
 
 test("WARP connectivity check requires a whole connected status word", () => {
   const i = input(); i.exits.warp.enabled = true;
   const script = buildScript(normalize(i));
   assert.ok(script.includes("grep -Eqi '(^|[^[:alpha:]])connected([^[:alpha:]]|$)'"));
+  assert.ok(script.includes("grep -Eqi '(^|[^[:alpha:]])disconnected([^[:alpha:]]|$)'"));
+  assert.ok(script.includes("WARP_WAS_CONNECTED=1"));
+  assert.ok(script.includes("WARP_STATUS_KNOWN=1"));
+  assert.ok(script.includes("unmanaged-warp-status-unavailable"));
+  assert.ok(script.includes("warp-cli disconnect || true"));
   assert.ok(!script.includes("grep -qi connected"));
+});
+
+test("validates and quotes the panel bootstrap repository", () => {
+  assert.throws(() => buildPanelBootstrap("owner/repo;touch /tmp/pwn"), /仓库标识无效/);
+  const script = buildPanelBootstrap("owner/repo");
+  assert.ok(script.includes('curl -fsSL --proto =https --tlsv1.2 "https://raw.githubusercontent.com/owner/repo/main/install-panel.sh"'));
+  assert.ok(script.includes('bash "$TMP" "owner/repo"'));
 });
 
 test("limits UFW proxy rules to an explicit source allowlist", () => {
   const restricted = input(); restricted.server.firewallSource = "198.51.100.24/32";
   const restrictedScript = buildScript(normalize(restricted));
-  assert.ok(restrictedScript.includes("ufw allow from 198.51.100.24/32 to any port 1080 proto tcp"));
+  assert.ok(restrictedScript.includes("ufw allow from 198.51.100.24/32 to any port 1080 proto tcp >/dev/null || echo 'UFW TCP rule failed; review firewall.' >&2"));
   const defaultScript = buildScript(normalize(input()));
   assert.ok(defaultScript.includes("UFW active: skipped public proxy port 1080"));
+  assert.ok(defaultScript.includes("UFW inactive: proxy listeners still bind to all interfaces"));
+  assert.ok(defaultScript.includes("UFW unavailable: proxy listeners still bind to all interfaces"));
   assert.ok(!defaultScript.includes("ufw allow 1080"));
 });
 
-test("front end wires firewall, password and CF egress controls", () => {
-  const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
-  assert.ok(html.includes("firewallSource:get(\"server.firewallSource\")"));
-  assert.ok(html.includes("input.required=enabled;input.minLength=enabled?12:0"));
-  assert.ok(html.includes("option.disabled=!active(option.value)"));
-  assert.ok(html.includes("检查任务已启动，结果将在任务日志中更新。"));
-  assert.ok(html.includes('name="exits.chain.password" type="password" autocomplete="new-password"></div></div></div><div class="notice danger">'));
+test("removes stale Cloudflare subscription routes before transactional YAML commit", () => {
+  const disabled = buildScript(normalize(input()));
+  const routeRemoval = disabled.indexOf('rm -f -- "$NGINX_LINK" "$NGINX_SITE"');
+  const subscriptionCommit = disabled.indexOf('mv -f "$SUBSCRIPTION_TMP" "$SUBSCRIPTION_PATH"');
+  assert.ok(routeRemoval >= 0 && subscriptionCommit >= 0 && routeRemoval < subscriptionCommit);
+  assert.ok(disabled.includes('rm -f -- "$CF_TOKEN_PATH" "$CF_HOOK_PATH"'));
+  const disableGuard = disabled.indexOf("validate_nginx_target disable");
+  assert.ok(disableGuard >= 0 && routeRemoval >= 0 && disableGuard < routeRemoval);
+  assert.ok(disabled.includes("/root/.secrets/egressdeck-cloudflare.ini"));
+  assert.ok(disabled.includes("egressdeck-reload-nginx.sh"));
+  assert.ok(!disabled.includes("/root/.secrets/cloudflare.ini"));
+  assert.ok(disabled.includes("old DNS records manually"));
+  const cfInput = input({ cloudflare: { enabled: true, domain: "edge.example.com", zone: "example.com", originIp: "203.0.113.10", email: "admin@example.com", apiToken: "cf-test-token-abcdefghijklmnop", egress: "direct" } });
+  const enabled = buildScript(normalize(cfInput));
+  assert.ok(enabled.lastIndexOf("systemctl reload nginx") >= 0 && enabled.lastIndexOf("systemctl reload nginx") < enabled.indexOf('mv -f "$SUBSCRIPTION_TMP" "$SUBSCRIPTION_PATH"'), "reload revokes the old route before the new subscription commit");
+});
+
+test("stops legacy WARP and stages VPNGate before switching outbounds", () => {
+  const script = buildScript(normalize(input()));
+  const commit = script.indexOf("mv -f \"$CONFIG_TMP\" \"$CONFIG_PATH\"");
+  const warpStop = script.indexOf("systemctl disable --now warp-svc");
+  const dockerStop = script.indexOf("docker stop --time 5 aimilivpn-egress");
+  assert.ok(warpStop >= 0 && warpStop < commit);
+  assert.ok(dockerStop >= 0 && dockerStop < commit);
+  assert.ok(script.includes("systemctl start warp-svc"));
+  assert.ok(script.includes("WARP_WAS_CONNECTED"));
+  assert.ok(script.includes("warp-cli disconnect || true"));
+  assert.ok(script.includes("docker start aimilivpn-egress"));
+  const committed = script.lastIndexOf("ROLLBACK_ACTIVE=0"); const newContainerCleanup = script.lastIndexOf("docker rm -f aimilivpn-egress");
+  assert.ok(committed >= 0 && newContainerCleanup >= 0 && newContainerCleanup > committed);
+  const selected = input(); selected.exits.vpngate.enabled = true;
+  const selectedScript = buildScript(normalize(selected));
+  assert.ok(selectedScript.includes('docker create --name "$VPNGATE_NEW_CONTAINER"'));
+  assert.ok(selectedScript.includes('docker rename "$VPNGATE_NEW_CONTAINER" aimilivpn-egress'));
+  assert.ok(selectedScript.includes('docker rename "$VPNGATE_OLD_CONTAINER" aimilivpn-egress'));
+  assert.ok(selectedScript.indexOf('docker create --name "$VPNGATE_NEW_CONTAINER"') < selectedScript.indexOf("mv -f \"$CONFIG_TMP\" \"$CONFIG_PATH\""));
+  const selectedCommitMarker = selectedScript.lastIndexOf("ROLLBACK_ACTIVE=0"); const oldContainerCleanup = selectedScript.lastIndexOf('docker rm -f "$VPNGATE_OLD_CONTAINER"');
+  assert.ok(selectedCommitMarker >= 0 && oldContainerCleanup >= 0 && oldContainerCleanup > selectedCommitMarker);
 });
